@@ -22,7 +22,7 @@ function makeCtx(opts = {}) {
       register: (route) => { routes.push(route); return () => {} },
       registerUpgrade: (route) => { upgrades.push(route); return () => {} },
     },
-    connection: opts.connection || { requestRejection: () => (opts.rejectWith != null ? opts.rejectWith : undefined) },
+    connection: opts.connection || { requestRejection: () => ('rejectWith' in opts ? opts.rejectWith : undefined) },
     effect: (fn) => fn(),
   }
 }
@@ -120,7 +120,7 @@ test('信任栅栏：requestRejection 有值时以该状态码拒绝且不写流
 test('无 webServer 时返回 null 而不抛错（独立降级）', () => {
   const ctx = makeCtx({ webServerFail: true })
   const hub = Kit.ensureHostHub(ctx, {})
-  assert.equal(hub === null || typeof hub.publish === 'function', true)
+  assert.equal(hub, null)
 })
 
 test('新宿主：owner peer 放行 SSE，绝不触碰 connection 鉴权 API', async () => {
@@ -218,8 +218,19 @@ test('旧宿主：401/403/503 回退 requestRejection 且返回非空 JSON', asy
   }
 })
 
+test('旧宿主：合法状态码边界 400/599 保留，null 属于非法值回落 403', async () => {
+  for (const status of [400, 599]) {
+    const ctx = makeCtx({ rejectWith: status })
+    Kit.ensureHostHub(ctx, { webServer: ctx.webServer, connection: ctx.connection })
+    const { req, res } = sseReqRes()
+    await ctx.routes[0].handler(req, res)
+    assert.equal(res.status(), status)
+    assert.ok(res.json().error)
+  }
+})
+
 test('旧宿主：非法 rejection 值回落 403，放行时沿用 SSE', async () => {
-  for (const bad of [true, '401', 200, 399, 600, NaN]) {
+  for (const bad of [null, true, '401', 200, 399, 600, NaN]) {
     const ctx = makeCtx({ rejectWith: bad })
     Kit.ensureHostHub(ctx, { webServer: ctx.webServer, connection: ctx.connection })
     const { req, res } = sseReqRes()
@@ -320,18 +331,18 @@ test('upgrade 旧宿主：requestRejection 拒绝 → 写响应并 destroy；放
   assert.equal(allowed.record.writes.length, 0, '放行时无 HTTP 拒绝输出')
 })
 
-test('opts.connection 缺失/为 null/getter 抛错：不抛出（返回 null 或可发布服务）', () => {
+test('opts.connection 缺失/为 null/getter 抛错：返回 null 而不抛出', () => {
   const ctx = makeCtx()
   const throwingOpts = {
     get webServer() { return ctx.webServer },
     get connection() { throw new Error('connection getter exploded') },
   }
   const hub = Kit.ensureHostHub(ctx, throwingOpts)
-  assert.equal(hub === null || typeof hub.publish === 'function', true)
+  assert.equal(hub, null)
   const missing = Kit.ensureHostHub(makeCtx(), { webServer: ctx.webServer })
-  assert.equal(missing === null || typeof missing.publish === 'function', true)
+  assert.equal(missing, null)
   const nulled = Kit.ensureHostHub(makeCtx(), { webServer: ctx.webServer, connection: null })
-  assert.equal(nulled === null || typeof nulled.publish === 'function', true)
+  assert.equal(nulled, null)
 })
 
 test('client/source.js：ws 优先、单连接、按插件名分发、可取消', () => {

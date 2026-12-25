@@ -213,7 +213,7 @@ function resolveHubAuthRejection(o, req, hasPeerArg, peer) {
     // 保留 connection 作为 receiver 直接调用：旧宿主 service 方法依赖 this。
     if (typeof connection.requestRejection === 'function') {
       const rejection = connection.requestRejection(req)
-      if (rejection === undefined || rejection === null) return undefined
+      if (rejection === undefined) return undefined
       const status = normalizeAuthStatus(rejection)
       return { status, error: authErrorMessage(status) }
     }
