@@ -140,6 +140,93 @@ const EVENT_HUB_ROUTE = '/dsh-event-hub/api/stream'
 const EVENT_HUB_WS_PATH = '/dsh-event-hub/ws'
 const EVENT_HUB_SERVICE = 'dsh-event-hub'
 
+// ── 宿主鉴权契约（dsh 0.3.x）────────────────────────────────────────────
+// 0.3.x 移除 connection.requestRejection：webServer 按路由 auth:'required'
+// 在进入 handler 前完成 Host/Origin + 凭据准入，并把准入的 Peer 作为末尾
+// 参数传入（HTTP: (req, res, peer?)，upgrade: (req, socket, head, peer?)）。
+// 旧宿主（<= 0.2.2）不传 peer，继续用 connection.requestRejection 兜底。
+// 任何 getter/调用异常一律 fail-closed 403；拒绝响应始终是非空 JSON。
+function normalizeAuthStatus(status) {
+  return typeof status === 'number' && Number.isInteger(status) && status >= 400 && status <= 599 ? status : 403
+}
+
+function authErrorMessage(status) {
+  if (status === 401) return 'unauthorized: connection trust check rejected the request'
+  if (status === 503) return 'authentication unavailable: connection trust check failed'
+  return 'forbidden: connection trust check rejected the request'
+}
+
+function sendAuthError(res, status, error) {
+  const safe = normalizeAuthStatus(status)
+  const message = typeof error === 'string' && error !== '' ? error : authErrorMessage(safe)
+  try {
+    res.writeHead(safe, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
+    res.end(JSON.stringify({ error: message }))
+  } catch { /* 客户端早断：响应写不回去就算了 */ }
+}
+
+function rejectUpgrade(socket, status, error) {
+  const safe = normalizeAuthStatus(status)
+  const message = typeof error === 'string' && error !== '' ? error : authErrorMessage(safe)
+  const body = JSON.stringify({ error: message })
+  const reason = safe === 401 ? 'Unauthorized' : safe === 503 ? 'Service Unavailable' : 'Forbidden'
+  const head = [
+    `HTTP/1.1 ${safe} ${reason}`,
+    'Connection: close',
+    'Cache-Control: no-store',
+    'Content-Type: application/json; charset=utf-8',
+    `Content-Length: ${Buffer.byteLength(body)}`,
+    '',
+    '',
+  ].join('\r\n')
+  const response = head + body
+  try {
+    if (socket && typeof socket.end === 'function') socket.end(response)
+    else if (socket && typeof socket.write === 'function') socket.write(response)
+  } catch { /* 写不回去也照样销毁 */ }
+  try { if (socket && typeof socket.destroy === 'function') socket.destroy() } catch {}
+}
+
+function resolveHubAuthRejection(o, req, hasPeerArg, peer) {
+  try {
+    if (hasPeerArg) {
+      if (peer === null || typeof peer !== 'object') {
+        return { status: 403, error: 'forbidden: authenticated peer required' }
+      }
+      const principal = peer.principal
+      if (principal === null || typeof principal !== 'object' || principal.kind !== 'owner') {
+        return { status: 403, error: 'forbidden: owner access required' }
+      }
+      const signal = peer.signal
+      if (signal !== undefined && signal !== null && signal.aborted === true) {
+        return { status: 401, error: 'unauthorized: peer is no longer active' }
+      }
+      return undefined
+    }
+    let connection
+    try {
+      connection = o.connection
+    } catch {
+      return { status: 403, error: 'forbidden: connection trust check failed' }
+    }
+    if (connection === undefined || connection === null) return undefined
+    // 保留 connection 作为 receiver 直接调用：旧宿主 service 方法依赖 this。
+    if (typeof connection.requestRejection === 'function') {
+      const rejection = connection.requestRejection(req)
+      if (rejection === undefined || rejection === null) return undefined
+      const status = normalizeAuthStatus(rejection)
+      return { status, error: authErrorMessage(status) }
+    }
+    // 只有 admit() 的过渡宿主本应经 webServer 传入 peer；没有 peer 就 fail-closed。
+    if (typeof connection.admit === 'function') {
+      return { status: 403, error: 'forbidden: authenticated peer required' }
+    }
+    return undefined
+  } catch {
+    return { status: 403, error: 'forbidden: connection trust check failed' }
+  }
+}
+
 /**
  * 取得（或创建）进程内唯一的枢纽服务。
  * @param ctx cordis 插件上下文（用于 provide/get）
@@ -150,7 +237,11 @@ function ensureHostHub(ctx, opts) {
   const o = opts || {}
   const existing = typeof ctx.get === 'function' ? ctx.get(EVENT_HUB_SERVICE) : null
   if (existing && typeof existing.publish === 'function') return existing
-  if (!o.webServer || !o.connection) return null
+  let webServer
+  let connection
+  try { webServer = o.webServer } catch { webServer = undefined }
+  try { connection = o.connection } catch { connection = undefined }
+  if (!webServer || connection === undefined || connection === null) return null
 
   const subscribers = new Set() // SSE 订阅响应
   const wsClients = new Set() // WebSocket 客户端
@@ -174,16 +265,19 @@ function ensureHostHub(ctx, opts) {
   try { ctx.provide(EVENT_HUB_SERVICE, service) } catch { /* 已被并发提供：沿用 get 结果 */ }
 
   try {
-    const disposeRoute = o.webServer.register({
+    const disposeRoute = webServer.register({
       kind: 'prefix',
       path: '/dsh-event-hub/api',
-      handler: async (req, res) => {
-        const rejection = typeof o.connection.requestRejection === 'function'
-          ? o.connection.requestRejection(req)
-          : undefined
-        if (rejection !== undefined) {
-          res.writeHead(rejection)
-          res.end()
+      auth: 'required',
+      handler: async (req, res, ...hostArgs) => {
+        const authError = resolveHubAuthRejection(
+          o,
+          req,
+          hostArgs.length > 0,
+          hostArgs[hostArgs.length - 1],
+        )
+        if (authError !== undefined) {
+          sendAuthError(res, authError.status, authError.error)
           return
         }
         try {
@@ -221,21 +315,29 @@ function ensureHostHub(ctx, opts) {
       // WebSocket 主通道：官方 registerUpgrade 接口（网关 19843 透传 upgrade）
       const { WebSocketServer } = require('ws')
       const wss = new WebSocketServer({ noServer: true })
-      disposeUpgrade = o.webServer.registerUpgrade({
+      disposeUpgrade = webServer.registerUpgrade({
         path: EVENT_HUB_WS_PATH,
-        handler: (req, socket, head) => {
-          const rejection = typeof o.connection.requestRejection === 'function'
-            ? o.connection.requestRejection(req)
-            : undefined
-          if (rejection !== undefined) {
-            socket.destroy()
+        auth: 'required',
+        handler: (req, socket, head, ...hostArgs) => {
+          const authError = resolveHubAuthRejection(
+            o,
+            req,
+            hostArgs.length > 0,
+            hostArgs[hostArgs.length - 1],
+          )
+          if (authError !== undefined) {
+            rejectUpgrade(socket, authError.status, authError.error)
             return
           }
-          wss.handleUpgrade(req, socket, head, (ws) => {
-            wsClients.add(ws)
-            ws.on('close', () => wsClients.delete(ws))
-            ws.on('error', () => wsClients.delete(ws))
-          })
+          try {
+            wss.handleUpgrade(req, socket, head, (ws) => {
+              wsClients.add(ws)
+              ws.on('close', () => wsClients.delete(ws))
+              ws.on('error', () => wsClients.delete(ws))
+            })
+          } catch {
+            try { socket.destroy() } catch {}
+          }
         },
       })
     } catch { /* registerUpgrade 接口不存在：降级为仅 SSE */ }
