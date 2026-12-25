@@ -93,6 +93,7 @@ const off = PluginKit.connectEvents('dsh-fireworks', (data, frame) => {
 
 | 插件版本 | 适配 dsh 版本 | 备注 |
 |---------|--------------|------|
+| 0.5.2 | 0.3.0-rc.4 | 适配 DSH 0.3 宿主鉴权契约：ensureHostHub 的 SSE/WS 路由声明 `auth:'required'` 并校验 owner peer，保留旧宿主 `requestRejection` 回退，拒绝与异常 fail-closed |
 | 0.4.0 | 0.1.7-rc.2 | 新增共享事件推送枢纽（ensureHostHub / connectEvents） |
 | 0.3.2 | 0.1.7-rc.2 | 已在 @deepseek-ai/dsh@0.1.7-rc.2 下验证运行 |
 
